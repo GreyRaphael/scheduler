@@ -1,7 +1,8 @@
+use anyhow::{Context, Result};
 use clap::Parser;
 use serde::Deserialize;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 const DEFAULT_LISTEN: &str = "0.0.0.0:7070";
 const DEFAULT_DB: &str = "./scheduler.db";
@@ -15,6 +16,8 @@ struct FileConfig {
     db: Option<String>,
     token: Option<String>,
     log_level: Option<String>,
+    max_history: Option<usize>,
+    default_timeout: Option<u64>,
 }
 
 #[derive(Parser, Debug, Clone)]
@@ -38,40 +41,70 @@ pub struct Config {
     #[arg(long, env = "SCHEDULER_DEFAULT_TIMEOUT")]
     pub default_timeout: Option<u64>,
 
-    #[arg(long, env = "SCHEDULER_CONFIG", default_value = "config.toml")]
-    pub config: PathBuf,
+    #[arg(long, env = "SCHEDULER_CONFIG")]
+    pub config: Option<PathBuf>,
 }
 
 impl Config {
-    pub fn load() -> Self {
+    pub fn load() -> Result<Self> {
         let cli = Config::parse();
-        let file_cfg = if cli.config.exists() {
-            std::fs::read_to_string(&cli.config)
-                .ok()
-                .and_then(|s| toml::from_str::<FileConfig>(&s).ok())
-                .unwrap_or_default()
-        } else {
-            FileConfig::default()
+        let file_cfg = match &cli.config {
+            Some(path) => {
+                let raw = std::fs::read_to_string(path)
+                    .with_context(|| format!("Failed to read config file '{}'", path.display()))?;
+                toml::from_str::<FileConfig>(&raw)
+                    .with_context(|| format!("Failed to parse config file '{}'", path.display()))?
+            }
+            None => {
+                let default_path = Path::new("config.toml");
+                if default_path.exists() {
+                    let raw = std::fs::read_to_string(default_path).with_context(|| {
+                        format!("Failed to read config file '{}'", default_path.display())
+                    })?;
+                    toml::from_str::<FileConfig>(&raw).with_context(|| {
+                        format!("Failed to parse config file '{}'", default_path.display())
+                    })?
+                } else {
+                    FileConfig::default()
+                }
+            }
         };
 
-        let listen = cli.listen
-            .or_else(|| file_cfg.listen.as_ref().and_then(|s| s.parse().ok()))
-            .unwrap_or_else(|| DEFAULT_LISTEN.parse().unwrap());
+        let listen = match (cli.listen, file_cfg.listen) {
+            (Some(addr), _) => addr,
+            (None, Some(s)) => s
+                .parse()
+                .with_context(|| format!("Invalid listen address '{s}' in config file"))?,
+            (None, None) => DEFAULT_LISTEN.parse().expect("valid default listen address"),
+        };
 
-        let db = cli.db
+        let db = cli
+            .db
             .or_else(|| file_cfg.db.map(PathBuf::from))
             .unwrap_or_else(|| PathBuf::from(DEFAULT_DB));
 
         let token = cli.token.or(file_cfg.token).filter(|s| !s.is_empty());
 
-        let log_level = cli.log_level
+        let log_level = cli
+            .log_level
             .or(file_cfg.log_level)
             .unwrap_or_else(|| DEFAULT_LOG_LEVEL.to_string());
 
-        let max_history = cli.max_history.unwrap_or(DEFAULT_MAX_HISTORY);
-        let default_timeout = cli.default_timeout.unwrap_or(DEFAULT_TIMEOUT);
+        let max_history = cli
+            .max_history
+            .or(file_cfg.max_history)
+            .unwrap_or(DEFAULT_MAX_HISTORY);
 
-        Config {
+        let default_timeout = cli
+            .default_timeout
+            .or(file_cfg.default_timeout)
+            .unwrap_or(DEFAULT_TIMEOUT);
+
+        if default_timeout == 0 {
+            anyhow::bail!("default_timeout must be greater than 0");
+        }
+
+        Ok(Config {
             listen: Some(listen),
             db: Some(db),
             token,
@@ -79,7 +112,7 @@ impl Config {
             max_history: Some(max_history),
             default_timeout: Some(default_timeout),
             config: cli.config,
-        }
+        })
     }
 
     pub fn listen_addr(&self) -> SocketAddr {
@@ -96,5 +129,9 @@ impl Config {
 
     pub fn max_history(&self) -> usize {
         self.max_history.unwrap_or(DEFAULT_MAX_HISTORY)
+    }
+
+    pub fn default_timeout(&self) -> u64 {
+        self.default_timeout.unwrap_or(DEFAULT_TIMEOUT)
     }
 }

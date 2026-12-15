@@ -12,7 +12,7 @@ impl AppError {
         tracing::error!("Internal error: {e}");
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
-            message: e.to_string(),
+            message: "Internal server error".to_string(),
         }
     }
 
@@ -40,6 +40,20 @@ impl AppError {
     pub fn unavailable(msg: &str) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
+            message: msg.to_string(),
+        }
+    }
+
+    pub fn too_many_requests(msg: &str) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: msg.to_string(),
+        }
+    }
+
+    pub fn unauthorized(msg: &str) -> Self {
+        Self {
+            status: StatusCode::UNAUTHORIZED,
             message: msg.to_string(),
         }
     }

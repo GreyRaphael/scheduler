@@ -5,13 +5,18 @@ mod models;
 mod scheduler;
 
 use anyhow::Result;
+use axum::body::Body;
+use axum::http::{header, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::Router;
 use rust_embed::Embed;
+use std::sync::Arc;
 use tokio::signal;
+use tokio::sync::Mutex;
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
+use api::auth::LoginRateLimiter;
 use api::AppState;
 use config::Config;
 
@@ -21,7 +26,7 @@ struct Assets;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = Config::load();
+    let config = Config::load()?;
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -30,16 +35,27 @@ async fn main() -> Result<()> {
         )
         .init();
 
+    if config.token.is_none() && !config.listen_addr().ip().is_loopback() {
+        warn!(
+            "SECURITY WARNING: Listening on non-loopback address {} without an auth token exposes unauthenticated command execution!",
+            config.listen_addr()
+        );
+    }
+
     info!("Starting scheduler on {}", config.listen_addr());
 
     let db_path = config.db_path().to_string_lossy().to_string();
     let pool = db::init_db(&db_path).await?;
     info!("Database initialized: {db_path}");
 
-    let engine = scheduler::SchedulerEngine::new(pool.clone(), config.max_history());
+    let engine = scheduler::SchedulerEngine::new(
+        pool.clone(),
+        config.max_history(),
+        config.default_timeout(),
+    );
     let scheduler_tx = engine.command_sender();
 
-    let scheduler_handle = tokio::spawn(async move {
+    let mut scheduler_handle = tokio::spawn(async move {
         engine.run().await;
     });
 
@@ -47,12 +63,12 @@ async fn main() -> Result<()> {
         pool: pool.clone(),
         scheduler_tx: scheduler_tx.clone(),
         auth_token: config.token.clone(),
+        login_limiter: Arc::new(Mutex::new(LoginRateLimiter::default())),
     };
 
     let api_routes = api::api_router(state.clone());
 
-    let static_routes = Router::new()
-        .fallback(static_handler);
+    let static_routes = Router::new().fallback(static_handler);
 
     let app = Router::new()
         .merge(api_routes)
@@ -69,21 +85,22 @@ async fn main() -> Result<()> {
             if let Err(e) = result {
                 warn!("Server error: {e}");
             }
+            let _ = scheduler_tx.send(scheduler::SchedulerCommand::Shutdown).await;
+            let _ = scheduler_handle.await;
         }
-        _ = scheduler_handle => {
+        _ = &mut scheduler_handle => {
             warn!("Scheduler engine exited unexpectedly");
         }
     }
 
-    let _ = scheduler_tx.send(scheduler::SchedulerCommand::Shutdown).await;
     info!("Shutdown complete");
     Ok(())
 }
 
-async fn static_handler(uri: axum::http::Uri) -> impl IntoResponse {
+async fn static_handler(uri: Uri) -> impl IntoResponse {
     let path = uri.path().trim_start_matches('/');
     if path.starts_with("api/") {
-        return axum::http::StatusCode::NOT_FOUND.into_response();
+        return StatusCode::NOT_FOUND.into_response();
     }
     let is_index = path.is_empty() || path == "index.html";
 
@@ -102,23 +119,34 @@ async fn static_handler(uri: axum::http::Uri) -> impl IntoResponse {
                     .first_or_octet_stream()
                     .to_string()
             };
+            let cache_control = if is_index {
+                "no-cache"
+            } else {
+                "public, max-age=3600"
+            };
             (
-                axum::http::StatusCode::OK,
-                [(axum::http::header::CONTENT_TYPE, mime)],
-                content.data.to_vec(),
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, mime),
+                    (header::CACHE_CONTROL, cache_control.to_string()),
+                ],
+                Body::from(content.data),
             )
                 .into_response()
         }
         None => {
             if let Some(content) = Assets::get("index.html") {
                 (
-                    axum::http::StatusCode::OK,
-                    [(axum::http::header::CONTENT_TYPE, "text/html".to_string())],
-                    content.data.to_vec(),
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "text/html".to_string()),
+                        (header::CACHE_CONTROL, "no-cache".to_string()),
+                    ],
+                    Body::from(content.data),
                 )
                     .into_response()
             } else {
-                axum::http::StatusCode::NOT_FOUND.into_response()
+                StatusCode::NOT_FOUND.into_response()
             }
         }
     }

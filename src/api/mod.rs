@@ -5,9 +5,9 @@ pub mod history;
 pub mod scheduler_control;
 
 use axum::Router;
-use tokio::sync::mpsc;
+use std::sync::Arc;
+use tokio::sync::{mpsc, Mutex};
 use tower_http::compression::CompressionLayer;
-use tower_http::cors::CorsLayer;
 
 use crate::db::DbPool;
 use crate::scheduler::SchedulerCommand;
@@ -17,6 +17,7 @@ pub struct AppState {
     pub pool: DbPool,
     pub scheduler_tx: mpsc::Sender<SchedulerCommand>,
     pub auth_token: Option<String>,
+    pub login_limiter: Arc<Mutex<auth::LoginRateLimiter>>,
 }
 
 pub fn api_router(state: AppState) -> Router<()> {
@@ -27,22 +28,24 @@ pub fn api_router(state: AppState) -> Router<()> {
     let scheduler_router = scheduler_control::router(state.clone());
     let auth_router = auth::router(state.clone());
 
-    let mut api = Router::new()
+    let mut protected = Router::new()
         .nest("/tasks", tasks_router)
         .nest("/history", history_router)
-        .nest("/scheduler", scheduler_router)
-        .nest("/auth", auth_router);
+        .nest("/scheduler", scheduler_router);
 
     if auth_required {
-        api = api.layer(axum::middleware::from_fn_with_state(
+        protected = protected.layer(axum::middleware::from_fn_with_state(
             state.clone(),
             auth::auth_middleware,
         ));
     }
 
+    let api = Router::new()
+        .merge(protected)
+        .nest("/auth", auth_router);
+
     Router::new()
         .nest("/api/v1", api)
         .with_state(state)
-        .layer(CorsLayer::permissive())
         .layer(CompressionLayer::new())
 }
