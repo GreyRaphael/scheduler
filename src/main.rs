@@ -9,7 +9,6 @@ use axum::body::Body;
 use axum::http::{header, StatusCode, Uri};
 use axum::response::IntoResponse;
 use axum::Router;
-use rust_embed::Embed;
 use std::sync::Arc;
 use tokio::signal;
 use tokio::sync::Mutex;
@@ -20,9 +19,9 @@ use api::auth::LoginRateLimiter;
 use api::AppState;
 use config::Config;
 
-#[derive(Embed)]
-#[folder = "src/web/static/"]
-struct Assets;
+const INDEX_HTML: &[u8] = include_bytes!("web/static/index.html");
+const APP_JS: &[u8] = include_bytes!("web/static/app.js");
+const STYLE_CSS: &[u8] = include_bytes!("web/static/style.css");
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -102,54 +101,22 @@ async fn static_handler(uri: Uri) -> impl IntoResponse {
     if path.starts_with("api/") {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let is_index = path.is_empty() || path == "index.html";
 
-    let file = if is_index {
-        Assets::get("index.html")
-    } else {
-        Assets::get(path)
+    let (mime, cache_control, bytes) = match path {
+        "app.js" => ("application/javascript; charset=utf-8", "public, max-age=3600", APP_JS),
+        "style.css" => ("text/css; charset=utf-8", "public, max-age=3600", STYLE_CSS),
+        _ => ("text/html; charset=utf-8", "no-cache", INDEX_HTML),
     };
 
-    match file {
-        Some(content) => {
-            let mime = if is_index {
-                "text/html".to_string()
-            } else {
-                mime_guess::from_path(path)
-                    .first_or_octet_stream()
-                    .to_string()
-            };
-            let cache_control = if is_index {
-                "no-cache"
-            } else {
-                "public, max-age=3600"
-            };
-            (
-                StatusCode::OK,
-                [
-                    (header::CONTENT_TYPE, mime),
-                    (header::CACHE_CONTROL, cache_control.to_string()),
-                ],
-                Body::from(content.data),
-            )
-                .into_response()
-        }
-        None => {
-            if let Some(content) = Assets::get("index.html") {
-                (
-                    StatusCode::OK,
-                    [
-                        (header::CONTENT_TYPE, "text/html".to_string()),
-                        (header::CACHE_CONTROL, "no-cache".to_string()),
-                    ],
-                    Body::from(content.data),
-                )
-                    .into_response()
-            } else {
-                StatusCode::NOT_FOUND.into_response()
-            }
-        }
-    }
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CACHE_CONTROL, cache_control),
+        ],
+        Body::from(bytes),
+    )
+        .into_response()
 }
 
 async fn shutdown_signal() {

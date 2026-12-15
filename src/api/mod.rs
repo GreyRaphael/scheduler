@@ -7,7 +7,6 @@ pub mod scheduler_control;
 use axum::Router;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
-use tower_http::compression::CompressionLayer;
 
 use crate::db::DbPool;
 use crate::scheduler::SchedulerCommand;
@@ -47,5 +46,4 @@ pub fn api_router(state: AppState) -> Router<()> {
     Router::new()
         .nest("/api/v1", api)
         .with_state(state)
-        .layer(CompressionLayer::new())
 }
