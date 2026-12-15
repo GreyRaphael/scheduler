@@ -59,7 +59,7 @@ function relTime(iso) {
 }
 
 function badge(cls, text) {
-    return `<span class="badge badge-${cls}">${text}</span>`;
+    return `<span class="badge badge-${esc(cls)}">${esc(text)}</span>`;
 }
 
 let tasksAutoRefreshTimer = null;
@@ -122,9 +122,9 @@ async function loadTasks(page) {
                 : '-';
             return `
             <tr>
-                <td><a href="#" onclick="viewTask('${t.id}');return false" style="color:var(--primary)">${esc(t.name)}</a></td>
+                <td><a href="#" onclick="viewTask('${esc(t.id)}');return false" style="color:var(--primary)">${esc(t.name)}</a></td>
                 <td>${badge(t.status, t.status)}</td>
-                <td>${t.trigger_type}</td>
+                <td>${esc(t.trigger_type)}</td>
                 <td><code>${esc(t.trigger_expr)}</code></td>
                 <td>${t.command_config ? 'Cmd' : ''}${t.command_config && t.webhook_config ? '+' : ''}${t.webhook_config ? 'WH' : '-'}</td>
                 <td>${t.enabled ? badge('active','ON') : badge('paused','OFF')}</td>
@@ -132,10 +132,10 @@ async function loadTasks(page) {
                 <td>${lastResult}</td>
                 <td>${relTime(t.next_run_at)}</td>
                 <td class="actions-cell">
-                    <button class="btn btn-sm btn-outline" onclick="triggerTask('${t.id}')">Run</button>
-                    <button class="btn btn-sm btn-outline" onclick="toggleTask('${t.id}',${!t.enabled})">${t.enabled ? 'Disable' : 'Enable'}</button>
-                    <button class="btn btn-sm btn-outline" onclick="editTask('${t.id}')">Edit</button>
-                    <button class="btn btn-sm btn-danger" onclick="deleteTask('${t.id}','${esc(t.name)}')">Del</button>
+                    <button class="btn btn-sm btn-outline" onclick="triggerTask('${esc(t.id)}')">Run</button>
+                    <button class="btn btn-sm btn-outline" onclick="toggleTask('${esc(t.id)}',${!t.enabled})">${t.enabled ? 'Disable' : 'Enable'}</button>
+                    <button class="btn btn-sm btn-outline" onclick="editTask('${esc(t.id)}')">Edit</button>
+                    <button class="btn btn-sm btn-danger" data-id="${esc(t.id)}" data-name="${esc(t.name)}" onclick="deleteTask(this.dataset.id, this.dataset.name)">Del</button>
                 </td>
             </tr>
         `}).join('');
@@ -171,13 +171,13 @@ async function loadHistory(page) {
     try {
         const data = await api('/history' + qs);
         const rows = data.items.map(h => `
-            <tr onclick="viewHistory('${h.id}')" style="cursor:pointer">
+            <tr onclick="viewHistory('${esc(h.id)}')" style="cursor:pointer">
                 <td>${esc(h.task_name)}</td>
                 <td>${badge(h.status, h.status)}</td>
                 <td>${formatTime(h.started_at)}</td>
                 <td>${formatTime(h.finished_at)}</td>
                 <td>${h.exit_code ?? '-'}</td>
-                <td>${h.error_msg ? esc(h.error_msg).substring(0,50) : '-'}</td>
+                <td>${h.error_msg ? esc(h.error_msg.substring(0,50)) : '-'}</td>
             </tr>
         `).join('');
         const totalPages = Math.ceil(data.total / data.per_page);
@@ -214,7 +214,7 @@ async function viewTask(id) {
         const task = await api('/tasks/' + id);
         const history = await api('/history/task/' + id + '?per_page=10');
         const hRows = history.items.map(h => `
-            <tr onclick="viewHistory('${h.id}')" style="cursor:pointer">
+            <tr onclick="viewHistory('${esc(h.id)}')" style="cursor:pointer">
                 <td>${badge(h.status, h.status)}</td>
                 <td>${formatTime(h.started_at)}</td>
                 <td>${formatTime(h.finished_at)}</td>
@@ -226,9 +226,9 @@ async function viewTask(id) {
             <div class="detail-section">
                 <h3>Task Info</h3>
                 <div class="detail-grid">
-                    <div class="detail-item"><div class="label">ID</div><div class="val">${task.id}</div></div>
+                    <div class="detail-item"><div class="label">ID</div><div class="val">${esc(task.id)}</div></div>
                     <div class="detail-item"><div class="label">Status</div><div class="val">${badge(task.status, task.status)}</div></div>
-                    <div class="detail-item"><div class="label">Trigger</div><div class="val">${task.trigger_type} - <code>${esc(task.trigger_expr)}</code>${task.trigger_type === 'cron' && task.cron_tz_mode === 'local' ? ' <span class="badge badge-active">LOCAL</span>' : ''}</div></div>
+                    <div class="detail-item"><div class="label">Trigger</div><div class="val">${esc(task.trigger_type)} - <code>${esc(task.trigger_expr)}</code>${task.trigger_type === 'cron' && task.cron_tz_mode === 'local' ? ' <span class="badge badge-active">LOCAL</span>' : ''}</div></div>
                     <div class="detail-item"><div class="label">Actions</div><div class="val">${task.command_config ? 'Command' : ''}${task.command_config && task.webhook_config ? ' + ' : ''}${task.webhook_config ? 'Webhook' : ''}</div></div>
                     <div class="detail-item"><div class="label">Enabled</div><div class="val">${task.enabled ? 'Yes' : 'No'}</div></div>
                     <div class="detail-item"><div class="label">Max Retries</div><div class="val">${task.max_retries}</div></div>
@@ -239,8 +239,8 @@ async function viewTask(id) {
                     <div class="detail-item"><div class="label">Next Run</div><div class="val">${formatTime(task.next_run_at)}</div></div>
                 </div>
             </div>
-            ${task.command_config ? `<div class="detail-section"><h3>Command Config</h3><pre class="output-block">${JSON.stringify(task.command_config, null, 2)}</pre></div>` : ''}
-            ${task.webhook_config ? `<div class="detail-section"><h3>Webhook Config</h3><pre class="output-block">${JSON.stringify(task.webhook_config, null, 2)}</pre></div>` : ''}
+            ${task.command_config ? `<div class="detail-section"><h3>Command Config</h3><pre class="output-block">${esc(JSON.stringify(task.command_config, null, 2))}</pre></div>` : ''}
+            ${task.webhook_config ? `<div class="detail-section"><h3>Webhook Config</h3><pre class="output-block">${esc(JSON.stringify(task.webhook_config, null, 2))}</pre></div>` : ''}
             <div class="detail-section">
                 <h3>Recent Runs</h3>
                 ${hRows.length ? `<table><thead><tr><th>Status</th><th>Started</th><th>Finished</th><th>Exit</th></tr></thead><tbody>${hRows}</tbody></table>` : '<div class="empty-state">No runs yet</div>'}
@@ -260,8 +260,8 @@ async function viewHistory(id) {
             <div class="detail-section">
                 <h3>Run Info</h3>
                 <div class="detail-grid">
-                    <div class="detail-item"><div class="label">ID</div><div class="val">${h.id}</div></div>
-                    <div class="detail-item"><div class="label">Task ID</div><div class="val">${h.task_id}</div></div>
+                    <div class="detail-item"><div class="label">ID</div><div class="val">${esc(h.id)}</div></div>
+                    <div class="detail-item"><div class="label">Task ID</div><div class="val">${esc(h.task_id)}</div></div>
                     <div class="detail-item"><div class="label">Status</div><div class="val">${badge(h.status, h.status)}</div></div>
                     <div class="detail-item"><div class="label">Exit Code</div><div class="val">${h.exit_code ?? '-'}</div></div>
                     <div class="detail-item"><div class="label">Started</div><div class="val">${formatTime(h.started_at)}</div></div>
@@ -500,9 +500,9 @@ async function saveTask(e) {
         trigger_expr: document.getElementById('task-trigger-expr').value,
         max_retries: parseInt(document.getElementById('task-max-retries').value) || 0,
         timeout_secs: parseInt(document.getElementById('task-timeout').value) || 3600,
+        command_config: commandConfig,
+        webhook_config: webhookConfig,
     };
-    if (commandConfig) payload.command_config = commandConfig;
-    if (webhookConfig) payload.webhook_config = webhookConfig;
     if (tt === 'cron') {
         payload.cron_tz_mode = document.getElementById('task-cron-tz').value;
     }
@@ -521,10 +521,13 @@ async function saveTask(e) {
 }
 
 function esc(s) {
-    if (!s) return '';
-    const d = document.createElement('div');
-    d.textContent = s;
-    return d.innerHTML;
+    if (s === null || s === undefined) return '';
+    return String(s)
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
