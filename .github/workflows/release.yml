@@ -1,0 +1,136 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: scheduler
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: scheduler
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: scheduler.exe
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Run Tests
+        env:
+          AWS_LC_SYS_PREBUILT_NASM: "1"
+        run: cargo test --locked
+
+      - name: Build Release Binary
+        env:
+          AWS_LC_SYS_PREBUILT_NASM: "1"
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package Tarball (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          cp config.toml dist/config.toml
+          tar -C dist -czf "scheduler-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz" "${{ matrix.bin }}" config.toml
+
+      - name: Package Zip (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${{ matrix.bin }}"
+          Copy-Item config.toml dist/config.toml
+          Compress-Archive -Path dist/* -DestinationPath "scheduler-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: scheduler-${{ matrix.target }}
+          path: scheduler-${{ github.ref_name }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate Checksums
+        shell: bash
+        run: |
+          cd artifacts
+          sha256sum scheduler-* > checksums.txt
+
+      - name: Prepare Chinese Release Notes
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          from pathlib import Path
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          notes = ""
+          changelog = Path("CHANGELOG.md")
+          if changelog.exists():
+              text = changelog.read_text(encoding="utf-8")
+              pattern = rf"(?ms)^## {re.escape(tag)}(?:\s[^\n]*)?\n(.*?)(?=^## |\Z)"
+              m = re.search(pattern, text)
+              if m:
+                  notes = m.group(1).strip()
+
+          if not notes:
+              prev = subprocess.run(
+                  ["git", "describe", "--tags", "--abbrev=0", f"{tag}^"],
+                  capture_output=True, text=True
+              )
+              rev_range = f"{prev.stdout.strip()}..{tag}" if prev.returncode == 0 and prev.stdout.strip() else tag
+              log = subprocess.check_output(
+                  ["git", "log", rev_range, "--no-merges", "--pretty=format:- %s", "-n", "30"],
+                  text=True
+              ).strip()
+              notes = f"## 更新内容\n\n{log}" if log else f"发布版本 {tag}"
+
+          Path("release_notes.md").write_text(notes + "\n", encoding="utf-8")
+          PY
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Scheduler ${{ github.ref_name }}"
+          body_path: release_notes.md
+          files: artifacts/*
