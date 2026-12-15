@@ -2,6 +2,7 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
+use crate::db::task_repo::escape_like;
 use crate::models::{ExecutionHistory, HistoryFilter, PagedResult, RunStatus};
 
 fn row_to_history(row: &rusqlite::Row) -> rusqlite::Result<ExecutionHistory> {
@@ -21,18 +22,31 @@ fn row_to_history(row: &rusqlite::Row) -> rusqlite::Result<ExecutionHistory> {
         stdout: row.get(7)?,
         stderr: row.get(8)?,
         error_msg: row.get(9)?,
-        retry_count: row.get::<_, u32>(10)?,
+        retry_count: u32::try_from(row.get::<_, i64>(10)?).unwrap_or(0),
     })
 }
 
-const HISTORY_SELECT: &str = "SELECT h.id, h.task_id, t.name, h.started_at, h.finished_at, h.status, h.exit_code, h.stdout, h.stderr, h.error_msg, h.retry_count FROM execution_history h JOIN tasks t ON h.task_id = t.id";
+const HISTORY_DETAIL_SELECT: &str = "SELECT h.id, h.task_id, t.name, h.started_at, h.finished_at, h.status, h.exit_code, h.stdout, h.stderr, h.error_msg, h.retry_count FROM execution_history h JOIN tasks t ON h.task_id = t.id";
 
-pub fn insert_history(conn: &rusqlite::Connection, task_id: Uuid, status: RunStatus) -> Result<ExecutionHistory> {
+const HISTORY_LIST_SELECT: &str = "SELECT h.id, h.task_id, t.name, h.started_at, h.finished_at, h.status, h.exit_code, NULL, NULL, h.error_msg, h.retry_count FROM execution_history h JOIN tasks t ON h.task_id = t.id";
+
+pub fn insert_history(
+    conn: &rusqlite::Connection,
+    task_id: Uuid,
+    status: RunStatus,
+    retry_count: u32,
+) -> Result<ExecutionHistory> {
     let id = Uuid::new_v4();
     let now = Utc::now().to_rfc3339();
     conn.execute(
-        "INSERT INTO execution_history (id, task_id, started_at, status, retry_count) VALUES (?1, ?2, ?3, ?4, 0)",
-        rusqlite::params![id.to_string(), task_id.to_string(), now, status.as_str()],
+        "INSERT INTO execution_history (id, task_id, started_at, status, retry_count) VALUES (?1, ?2, ?3, ?4, ?5)",
+        rusqlite::params![
+            id.to_string(),
+            task_id.to_string(),
+            now,
+            status.as_str(),
+            i64::from(retry_count),
+        ],
     )?;
     get_history(conn, id)?.ok_or_else(|| anyhow::anyhow!("Failed to retrieve history"))
 }
@@ -55,7 +69,7 @@ pub fn update_history_result(
 }
 
 pub fn get_history(conn: &rusqlite::Connection, id: Uuid) -> Result<Option<ExecutionHistory>> {
-    let sql = format!("{HISTORY_SELECT} WHERE h.id = ?1");
+    let sql = format!("{HISTORY_DETAIL_SELECT} WHERE h.id = ?1");
     let mut stmt = conn.prepare(&sql)?;
     let mut rows = stmt.query_map([id.to_string()], row_to_history)?;
     match rows.next() {
@@ -71,8 +85,9 @@ pub fn list_task_history(
     per_page: Option<u32>,
 ) -> Result<PagedResult<ExecutionHistory>> {
     let page = page.unwrap_or(1).max(1);
-    let per_page = per_page.unwrap_or(20).min(100);
-    let offset = (page - 1) * per_page;
+    let per_page = per_page.unwrap_or(20).clamp(1, 100);
+    let offset = u64::from(page - 1).saturating_mul(u64::from(per_page));
+    let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
 
     let total: i64 = conn.query_row(
         "SELECT COUNT(*) FROM execution_history WHERE task_id = ?1",
@@ -80,18 +95,20 @@ pub fn list_task_history(
         |row| row.get(0),
     )?;
 
-    let sql = format!("{HISTORY_SELECT} WHERE h.task_id = ?1 ORDER BY h.started_at DESC LIMIT ?2 OFFSET ?3");
+    let sql = format!(
+        "{HISTORY_LIST_SELECT} WHERE h.task_id = ?1 ORDER BY h.started_at DESC LIMIT ?2 OFFSET ?3"
+    );
     let mut stmt = conn.prepare(&sql)?;
     let history = stmt
         .query_map(
-            rusqlite::params![task_id.to_string(), per_page as i64, offset as i64],
+            rusqlite::params![task_id.to_string(), i64::from(per_page), offset_i64],
             row_to_history,
         )?
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(PagedResult {
         items: history,
-        total: total as u64,
+        total: total.max(0) as u64,
         page,
         per_page,
     })
@@ -99,8 +116,9 @@ pub fn list_task_history(
 
 pub fn list_all_history(conn: &rusqlite::Connection, filter: HistoryFilter) -> Result<PagedResult<ExecutionHistory>> {
     let page = filter.page.unwrap_or(1).max(1);
-    let per_page = filter.per_page.unwrap_or(20).min(100);
-    let offset = (page - 1) * per_page;
+    let per_page = filter.per_page.unwrap_or(20).clamp(1, 100);
+    let offset = u64::from(page - 1).saturating_mul(u64::from(per_page));
+    let offset_i64 = i64::try_from(offset).unwrap_or(i64::MAX);
 
     let mut where_clauses = Vec::new();
     let mut params: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
@@ -112,8 +130,8 @@ pub fn list_all_history(conn: &rusqlite::Connection, filter: HistoryFilter) -> R
         idx += 1;
     }
     if let Some(ref task_name) = filter.task_name {
-        where_clauses.push(format!("t.name LIKE ?{idx}"));
-        params.push(Box::new(format!("%{task_name}%")));
+        where_clauses.push(format!("t.name LIKE ?{idx} ESCAPE '\\'"));
+        params.push(Box::new(format!("%{}%", escape_like(task_name))));
         idx += 1;
     }
     if let Some(ref status) = filter.status {
@@ -136,12 +154,12 @@ pub fn list_all_history(conn: &rusqlite::Connection, filter: HistoryFilter) -> R
     };
 
     let query_sql = format!(
-        "{HISTORY_SELECT} {where_sql} ORDER BY h.started_at DESC LIMIT ?{idx} OFFSET ?{}",
+        "{HISTORY_LIST_SELECT} {where_sql} ORDER BY h.started_at DESC LIMIT ?{idx} OFFSET ?{}",
         idx + 1
     );
     let mut stmt = conn.prepare(&query_sql)?;
-    params.push(Box::new(per_page as i64));
-    params.push(Box::new(offset as i64));
+    params.push(Box::new(i64::from(per_page)));
+    params.push(Box::new(offset_i64));
     let params_ref: Vec<&dyn rusqlite::types::ToSql> = params.iter().map(|p| p.as_ref()).collect();
     let history = stmt
         .query_map(params_ref.as_slice(), row_to_history)?
@@ -149,7 +167,7 @@ pub fn list_all_history(conn: &rusqlite::Connection, filter: HistoryFilter) -> R
 
     Ok(PagedResult {
         items: history,
-        total: total as u64,
+        total: total.max(0) as u64,
         page,
         per_page,
     })
